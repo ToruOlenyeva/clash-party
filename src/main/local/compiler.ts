@@ -4,25 +4,27 @@ export { ruleParts } from '../../shared/local-rules'
 import {
   LOCAL_BUILTIN_OUTBOUNDS,
   LOCAL_MODULES,
-  LOCAL_SHARED_CONFIG_KEYS,
-  type LocalSharedConfigKey,
   type LocalDraft,
   type LocalObject,
   type LocalPreview
 } from '../../shared/local-config'
-
-export type LocalSharedConfig = Partial<Pick<IMihomoConfig, LocalSharedConfigKey>>
+import { cloneLocal } from './clone'
 
 export function isObject(value: unknown): value is LocalObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+export interface LocalCompileOptions {
+  externalRuleProviders?: ReadonlySet<string>
+  allowUnknownRuleProviders?: boolean
+}
+
 export function compileLocalConfig(
   draft: LocalDraft,
-  shared: LocalSharedConfig = {}
+  options: LocalCompileOptions = {}
 ): LocalPreview {
   const errors: string[] = []
-  const config: LocalObject = structuredClone(draft.preserved || {})
+  const config: LocalObject = cloneLocal(draft.preserved || {})
   for (const key of Object.keys(LOCAL_MODULES)) {
     try {
       const value: unknown = parse(draft.modules[key])
@@ -30,10 +32,7 @@ export function compileLocalConfig(
       if (list ? !Array.isArray(value) : !isObject(value)) {
         throw new Error(list ? '应为 YAML 列表' : '应为 YAML 对象')
       }
-      const sharedValue = shared[key as keyof LocalSharedConfig]
-      if (sharedValue !== undefined && ['dns', 'hosts', 'tun', 'sniffer'].includes(key)) {
-        config[key] = structuredClone(sharedValue) as LocalObject
-      } else if (key === 'general') {
+      if (key === 'general') {
         for (const [field, fieldValue] of Object.entries(value as LocalObject)) {
           config[field] = fieldValue
         }
@@ -42,12 +41,6 @@ export function compileLocalConfig(
       errors.push(`${LOCAL_MODULES[key]}: ${String(e)}`)
       if (key !== 'general')
         config[key] = ['proxies', 'proxy-groups', 'rules'].includes(key) ? [] : {}
-    }
-  }
-  for (const key of LOCAL_SHARED_CONFIG_KEYS) {
-    const value = shared[key]
-    if (value !== undefined && !['dns', 'hosts', 'tun', 'sniffer'].includes(key)) {
-      config[key] = structuredClone(value) as LocalObject
     }
   }
   const proxies = config.proxies as LocalObject[]
@@ -113,9 +106,9 @@ export function compileLocalConfig(
         if (!Number.isSafeInteger(source.interval) || source.interval < 0)
           errors.push(`订阅 ${source.name}: 更新间隔必须是非负整数`)
         providers[source.name] = {
-          ...(source.ageSecretKey ? { 'age-secret-key': source.ageSecretKey } : {}),
           ...(source.proxy ? { proxy: source.proxy } : {}),
-          ...structuredClone(source.providerOptions || {}),
+          ...cloneLocal(source.providerOptions || {}),
+          ...(source.ageSecretKey ? { 'age-secret-key': source.ageSecretKey } : {}),
           type: 'http',
           url: source.url,
           interval: source.interval,
@@ -124,14 +117,22 @@ export function compileLocalConfig(
             'additional-prefix': source.prefix
           },
           header: {
+            ...(isObject(source.providerOptions?.header)
+              ? Object.fromEntries(
+                  Object.entries(source.providerOptions.header).filter(
+                    ([key]) =>
+                      !(source.userAgent && key.toLowerCase() === 'user-agent') &&
+                      !(source.authorization && key.toLowerCase() === 'authorization')
+                  )
+                )
+              : {}),
             ...(source.userAgent ? { 'User-Agent': [source.userAgent] } : {}),
-            ...(source.authorization ? { Authorization: [source.authorization] } : {}),
-            ...(isObject(source.providerOptions?.header) ? source.providerOptions.header : {})
+            ...(source.authorization ? { Authorization: [source.authorization] } : {})
           }
         }
       } else if (source.mode === 'inline')
         providers[source.name] = {
-          ...structuredClone(source.providerOptions || {}),
+          ...cloneLocal(source.providerOptions || {}),
           type: 'inline',
           payload: nodes
         }
@@ -157,7 +158,7 @@ export function compileLocalConfig(
     })
   }
   function outbound(value: unknown, location: string, owner?: string): void {
-    if (typeof value !== 'string' || !outbounds.has(value))
+    if (typeof value !== 'string' || (value !== 'GLOBAL' && !outbounds.has(value)))
       errors.push(`${location}: 未定义出站 ${String(value)}`)
     else if (owner && graph.has(value)) graph.get(owner)?.push(value)
   }
@@ -196,15 +197,6 @@ export function compileLocalConfig(
       if (typeof name !== 'string' || !Object.hasOwn(providers, name))
         errors.push(`策略组 ${owner}: 未定义代理集合 ${String(name)}`)
     })
-    if (
-      !group['include-all'] &&
-      !group['include-all-proxies'] &&
-      !group['include-all-providers'] &&
-      !(Array.isArray(group.proxies) && group.proxies.length) &&
-      !(Array.isArray(group.use) && group.use.length)
-    ) {
-      errors.push(`策略组 ${owner}: 至少添加一个节点、策略组或代理集合`)
-    }
   }
   for (const [kind, entries] of [
     ['代理集合', providers],
@@ -247,6 +239,9 @@ export function compileLocalConfig(
   }
   const subRules = config['sub-rules'] as Record<string, unknown>
   const subGraph = new Map<string, string[]>(Object.keys(subRules).map((name) => [name, []]))
+  const hasRuleProvider = (name: unknown): boolean =>
+    typeof name === 'string' &&
+    (Object.hasOwn(ruleProviders, name) || Boolean(options.externalRuleProviders?.has(name)))
   function rules(value: unknown, location: string, owner?: string): void {
     names(value, location, (rule) => {
       if (typeof rule !== 'string') {
@@ -256,7 +251,8 @@ export function compileLocalConfig(
       const parts = ruleParts(rule)
       const type = parts[0]
       for (const name of ruleSetNames(rule)) {
-        if (!Object.hasOwn(ruleProviders, name)) errors.push(`${location}: 未定义规则集合 ${name}`)
+        if (!options.allowUnknownRuleProviders && !hasRuleProvider(name))
+          errors.push(`${location}: 未定义规则集合 ${name}`)
       }
       if (type === 'SUB-RULE') {
         const target = parts[2]
@@ -291,7 +287,7 @@ export function compileLocalConfig(
   cycles(subGraph, '子规则')
   for (const key of ['route-address-set', 'route-exclude-address-set']) {
     names((config.tun as LocalObject)[key], `TUN.${key}`, (name) => {
-      if (typeof name !== 'string' || !Object.hasOwn(ruleProviders, name))
+      if (!options.allowUnknownRuleProviders && !hasRuleProvider(name))
         errors.push(`TUN.${key}: 未定义规则集合 ${String(name)}`)
     })
   }

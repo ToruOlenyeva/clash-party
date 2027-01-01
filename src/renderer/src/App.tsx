@@ -20,6 +20,7 @@ import { DEFAULT_ENABLE_TRAFFIC_LOGGER } from '../../shared/appConfig'
 import SiderItem from './components/sider/sider-item'
 import MihomoIcon from './components/base/mihomo-icon'
 import Hy2BandwidthModal from './components/profiles/hy2-bandwidth-modal'
+import UiPromptModal from './components/base/ui-prompt-modal'
 import { getSiderCardByPath } from './utils/sider'
 import { markInitialContentPartReady } from './utils/startup'
 
@@ -92,6 +93,8 @@ const App: React.FC = () => {
   }
   useDeferredRoutePreload()
   const { setTheme, systemTheme } = useTheme()
+  const setThemeRef = useRef(setTheme)
+  setThemeRef.current = setTheme
   const navigate: NavigateFunction = useNavigate()
   const location = useLocation()
   const page = useRoutes(routes)
@@ -162,9 +165,12 @@ const App: React.FC = () => {
 
   useEffect(() => {
     setNativeTheme(appTheme)
-    setTheme(appTheme)
+    // next-themes returns a new setTheme whenever the theme changes, so calling it directly
+    // here would make the effect re-run and snap the theme back to the old appTheme while
+    // the config update is still in flight, causing a flash.
+    setThemeRef.current(appTheme)
     setTitlebar()
-  }, [appTheme, systemTheme, setTheme, setTitlebar])
+  }, [appTheme, systemTheme, setTitlebar])
 
   useEffect(() => {
     applyTheme(customTheme || 'default.css').then(() => {
@@ -320,6 +326,7 @@ const App: React.FC = () => {
         </Suspense>
       </div>
       <Hy2BandwidthModal />
+      <UiPromptModal />
     </div>
   )
 }

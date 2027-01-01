@@ -7,7 +7,15 @@ import {
   patchControledMihomoConfig
 } from '../config'
 import { triggerSysProxy } from '../sys/sysproxy'
-import { quitWithoutCore } from '../core/manager'
+import {
+  checkMihomoCorePermissions,
+  isElevationCancelledError,
+  quitWithoutCore,
+  requestTunPermissions,
+  restartAsAdmin,
+  showErrorDialog,
+  showTunPermissionDialog
+} from '../core/manager'
 import i18next from '../../shared/i18n'
 import { floatingWindow, triggerFloatingWindow } from './floatingWindow'
 import { copyEnv, updateTrayIcon } from './tray'
@@ -65,9 +73,26 @@ export async function registerShortcut(
         const enable = tun?.enable ?? false
         try {
           if (!enable) {
-            await patchControledMihomoConfig({ tun: { enable: !enable }, dns: { enable: true } })
+            const hasPermissions = await checkMihomoCorePermissions()
+            if (!hasPermissions) {
+              if (process.platform === 'win32') {
+                const confirmed = await showTunPermissionDialog()
+                if (!confirmed) return
+                await restartAsAdmin()
+                return
+              }
+              try {
+                await requestTunPermissions()
+              } catch (error) {
+                if (!isElevationCancelledError(error)) {
+                  await showErrorDialog(i18next.t('tun.permissions.failed'), String(error))
+                }
+                return
+              }
+            }
+            await patchControledMihomoConfig({ tun: { enable: true }, dns: { enable: true } })
           } else {
-            await patchControledMihomoConfig({ tun: { enable: !enable } })
+            await patchControledMihomoConfig({ tun: { enable: false } })
           }
           new Notification({
             title: i18next.t(
@@ -131,10 +156,16 @@ export async function registerShortcut(
     case 'copyEnvShortcut': {
       return globalShortcut.register(newShortcut, async () => {
         const shellType = process.platform === 'win32' ? 'powershell' : 'bash'
-        await copyEnv(shellType)
-        new Notification({
-          title: i18next.t('common.notification.copyEnvSuccess')
-        }).show()
+        try {
+          await copyEnv(shellType)
+          new Notification({
+            title: i18next.t('common.notification.copyEnvSuccess')
+          }).show()
+        } catch (error) {
+          new Notification({
+            title: error instanceof Error ? error.message : String(error)
+          }).show()
+        }
       })
     }
   }

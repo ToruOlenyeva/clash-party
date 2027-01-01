@@ -8,7 +8,7 @@ import type { ReactNode } from 'react'
 /* eslint-disable react/prop-types */
 
 interface Props {
-  info: Pick<IProfileItem, 'name' | 'type' | 'updated' | 'extra'>
+  info: Pick<IProfileItem, 'name' | 'type' | 'updated' | 'extra' | 'pluginId'>
   isCurrent?: boolean
   actions: ReactNode
 }
@@ -22,7 +22,7 @@ const ProfileCardContent: React.FC<Props> = (props) => {
   const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
   const total = extra?.total ?? 0
   const typeChip =
-    info.type === 'local'
+    info.type === 'local' && !info.pluginId
       ? t('profiles.local')
       : info.type === 'remote' && !extra
         ? t('profiles.remote')
@@ -96,6 +96,7 @@ const ProfileCardContent: React.FC<Props> = (props) => {
             className="w-full"
             aria-label={t('profiles.trafficUsage')}
             classNames={{
+              track: `h-1.5 ${isCurrent ? 'bg-primary-foreground/25' : ''}`,
               indicator: isCurrent ? 'bg-primary-foreground' : 'bg-foreground'
             }}
             value={calcPercent(extra?.upload, extra?.download, extra?.total)}

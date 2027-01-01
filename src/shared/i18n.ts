@@ -4,6 +4,8 @@ import zhCN from '../renderer/src/locales/zh-CN.json'
 import zhTW from '../renderer/src/locales/zh-TW.json'
 import ruRU from '../renderer/src/locales/ru-RU.json'
 import faIR from '../renderer/src/locales/fa-IR.json'
+import arSA from '../renderer/src/locales/ar-SA.json'
+import ptBR from '../renderer/src/locales/pt-BR.json'
 
 export const resources = {
   'en-US': {
@@ -20,6 +22,12 @@ export const resources = {
   },
   'fa-IR': {
     translation: faIR
+  },
+  'ar-SA': {
+    translation: arSA
+  },
+  'pt-BR': {
+    translation: ptBR
   }
 }
 

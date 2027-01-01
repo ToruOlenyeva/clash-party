@@ -2,8 +2,10 @@ import { access, mkdtemp, readFile, rm, unlink } from 'fs/promises'
 import { constants, existsSync } from 'fs'
 import { execFile } from 'child_process'
 import { isAbsolute, join, relative, resolve } from 'path'
-import { promisify } from 'util'
+import { isDeepStrictEqual, promisify } from 'util'
 import { randomBytes } from 'crypto'
+import { Agent, globalAgent } from 'https'
+import { createSecureContext } from 'tls'
 import { tmpdir } from 'os'
 import { app } from 'electron'
 import i18next from 'i18next'
@@ -11,8 +13,8 @@ import axios, { AxiosResponse } from 'axios'
 import { parse, stringify } from '../utils/yaml'
 import { defaultProfile } from '../utils/template'
 import { decryptAgeContent } from '../utils/age'
-import { DEFAULT_MIHOMO_PORTS } from '../../shared/appConfig'
 import { subStorePort } from '../resolve/server'
+import { localProxyPorts } from '../utils/localProxyPorts'
 import { mihomoCloseAllConnections, mihomoHotReloadConfig } from '../core/mihomoApi'
 import { checkProfileConfig, restartCore, type CheckProfileOptions } from '../core/manager'
 import { generateProfile, globalOverrideIdsNow } from '../core/factory'
@@ -28,18 +30,29 @@ import { createLogger } from '../utils/logger'
 import { atomicWriteFile } from '../utils/safeFile'
 import { isHttpUrl } from '../utils/url'
 import { inspectHy2InYaml, patchHy2BandwidthInYaml } from '../utils/hy2Bandwidth'
-import type { LocalSubscriptionOptions } from '../../shared/local-config'
-import {
-  isLocalProfile,
-  LEGACY_SIMPLE_PROFILE_ID,
-  LOCAL_PROFILE_ID
-} from '../../shared/local-config'
+import { isLocalProfile, type LocalSubscriptionOptions } from '../../shared/local-config'
+import { findProfileSource } from '../../shared/profile-source'
+import { normalizeLocalProviderOptions } from '../local/providers'
 import { getAppConfig } from './app'
 import { getControledMihomoConfig } from './controledMihomo'
 import { isSilentHy2Context, requestHy2BandwidthPolicy } from './hy2Bandwidth'
 import { getPluginItem, pluginSchedule } from './plugin'
 import { runtimeConfigWriteQueue } from './runtimeConfigQueue'
 
+// Electron's Node TLS stack supports the hybrid group but may not advertise it by
+// default. Keep the existing groups for servers that only support classic ECDHE.
+function createSubscriptionAgent(): Agent | undefined {
+  const ecdhCurve = 'X25519MLKEM768:X25519:P-256:P-384'
+  try {
+    // Agent defers group validation until connect. Probe once, not on request failure.
+    createSecureContext({ ecdhCurve })
+  } catch {
+    return undefined
+  }
+  return new Agent({ ...globalAgent.options, ecdhCurve })
+}
+
+const subscriptionAgent = createSubscriptionAgent()
 const profileLogger = createLogger('Profile')
 const execFilePromise = promisify(execFile)
 
@@ -74,9 +87,10 @@ async function canRemoveProfileWorkDir(workDir: string): Promise<boolean> {
   }
 }
 
-async function removeProfileWorkDirWithPkexec(workDir: string): Promise<void> {
+async function removeProfileWorkDirWithElevation(workDir: string): Promise<void> {
   assertInsideWorkDir(workDir)
-  await execFilePromise('pkexec', ['rm', '-rf', '--', workDir])
+  const { runElevatedLinuxCommand } = await import('../core/linuxElevation')
+  await runElevatedLinuxCommand('rm', ['-rf', '--', workDir])
 }
 
 async function removeProfileWorkDir(id: string): Promise<void> {
@@ -85,7 +99,7 @@ async function removeProfileWorkDir(id: string): Promise<void> {
   assertInsideWorkDir(workDir)
 
   if (process.platform === 'linux' && !(await canRemoveProfileWorkDir(workDir))) {
-    await removeProfileWorkDirWithPkexec(workDir)
+    await removeProfileWorkDirWithElevation(workDir)
     return
   }
 
@@ -96,12 +110,19 @@ async function removeProfileWorkDir(id: string): Promise<void> {
       throw error
     }
 
-    await removeProfileWorkDirWithPkexec(workDir)
+    await removeProfileWorkDirWithElevation(workDir)
   }
 }
 
 // 每次经写队列提交的写入 +1：一次迟到的冷加载 / 强制读取不得用旧内容覆盖比它新的缓存（R2-ISS-045 同型）
 let profileConfigVersion = 0
+
+// 1.8.9 及更早版本删除或排序订阅时会在列表里留下 null，之后每次启动都在读取 id 时崩溃
+function normalizeProfileItems(config: IProfileConfig): void {
+  config.items = Array.isArray(config.items)
+    ? config.items.filter((item) => item !== null && typeof item === 'object')
+    : []
+}
 
 export async function getProfileConfig(force = false): Promise<IProfileConfig> {
   if (force || !profileConfig) {
@@ -112,7 +133,7 @@ export async function getProfileConfig(force = false): Promise<IProfileConfig> {
     if (profileConfigVersion === seen || !profileConfig) profileConfig = loaded
   }
   if (typeof profileConfig !== 'object') profileConfig = { items: [] }
-  if (!Array.isArray(profileConfig.items)) profileConfig.items = []
+  normalizeProfileItems(profileConfig)
   return JSON.parse(JSON.stringify(profileConfig))
 }
 
@@ -137,7 +158,7 @@ export async function updateProfileConfig(
     if (typeof currentConfig !== 'object') {
       throw new Error('Profile config is invalid')
     }
-    if (!Array.isArray(currentConfig.items)) currentConfig.items = []
+    normalizeProfileItems(currentConfig)
     const nextConfig = await updater(JSON.parse(JSON.stringify(currentConfig)))
     await atomicWriteFile(profileConfigPath(), stringify(nextConfig), { encoding: 'utf8' })
     profileConfig = nextConfig
@@ -208,60 +229,30 @@ function normalizeCustomHome(value?: string): string | undefined {
   throw new Error(i18next.t('profiles.editInfo.invalidHome'))
 }
 
-export async function ensureLocalProfileItem(): Promise<IProfileItem> {
-  const config = await getProfileConfig(true)
-  const existing = config.items.find(
-    (candidate) => candidate.id === LOCAL_PROFILE_ID || candidate.id === LEGACY_SIMPLE_PROFILE_ID
-  )
-  if (existing?.id === LOCAL_PROFILE_ID && existing.type === 'local' && existing.name)
-    return existing
-  const translated: unknown = i18next.t('profiles.localProfile')
-  const item: IProfileItem = {
-    id: LOCAL_PROFILE_ID,
-    type: 'local',
-    name:
-      typeof translated === 'string' && translated && translated !== 'profiles.localProfile'
-        ? translated
-        : '本地配置',
-    updated: Date.now()
-  }
-  await updateProfileConfig((next) => {
-    next.items = next.items.filter(
-      (candidate) =>
-        candidate.id === existing?.id ||
-        (candidate.id !== LOCAL_PROFILE_ID && candidate.id !== LEGACY_SIMPLE_PROFILE_ID)
-    )
-    const index = next.items.findIndex((candidate) => candidate.id === existing?.id)
-    if (index === -1) next.items.push(item)
-    else next.items[index] = { ...next.items[index], ...item }
-    if (next.current === existing?.id) next.current = LOCAL_PROFILE_ID
-    return next
-  })
-  const { BrowserWindow } = await import('electron')
-  for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('profileConfigUpdated')
-  }
-  return item
-}
-
 export async function updateProfileItem(
   item: IProfileItem,
-  sourceOptions?: LocalSubscriptionOptions
+  sourceOptions?: LocalSubscriptionOptions | null
 ): Promise<void> {
   const customHome = normalizeCustomHome(item.customHome)
   const previous = await getProfileItem(item.id)
+  if (sourceOptions === null && previous?.nodeSource && typeof previous.nodeSource === 'object') {
+    const { removeLocalSource } = await import('../local/service')
+    await removeLocalSource(item.id)
+  }
   await updateProfileConfig((config) => {
     const index = config.items.findIndex((i) => i.id === item.id)
     if (index === -1) {
       throw new Error('Profile not found')
     }
-    config.items[index] = { ...item, customHome }
+    const nextItem: IProfileItem = { ...item, customHome }
+    if (sourceOptions === null) delete nextItem.nodeSource
+    config.items[index] = nextItem
     return config
   })
   if (sourceOptions) {
     try {
       const { configureLocalSource } = await import('../local/service')
-      await configureLocalSource(item.id, sourceOptions)
+      await configureLocalSource(item.id, sourceOptions, previous)
     } catch (error) {
       if (previous) {
         await updateProfileItem(previous)
@@ -276,24 +267,57 @@ export async function updateProfileItem(
   }
 }
 
+// Settings saved while a refresh was downloading (a new name, an Age key...) must survive
+// the refresh writing its result back (#2365). `before` is the entry the refresh started
+// from; any field that differs from it in `latest` was changed meanwhile and is kept.
+function keepSettingsSavedDuringRefresh(
+  refreshed: IProfileItem,
+  before: IProfileItem,
+  latest: IProfileItem
+): IProfileItem {
+  const merged: Record<string, unknown> = { ...refreshed }
+  const beforeFields = before as unknown as Record<string, unknown>
+  const latestFields = latest as unknown as Record<string, unknown>
+  for (const key of new Set([...Object.keys(beforeFields), ...Object.keys(latestFields)])) {
+    if (isDeepStrictEqual(latestFields[key], beforeFields[key])) continue
+    if (latestFields[key] === undefined) delete merged[key]
+    else merged[key] = latestFields[key]
+  }
+  return merged as unknown as IProfileItem
+}
+
 export async function addProfileItem(
-  item: Partial<IProfileItem>,
+  requested: Partial<IProfileItem>,
   sourceOptions?: LocalSubscriptionOptions
 ): Promise<IProfileItem> {
-  const { getLocalState } = await import('../local/store')
-  const localState = await getLocalState()
-  const isLocalSource = (profileId: string): boolean =>
-    [...localState.draft.sources, ...localState.published.sources].some(
-      (source) => source.profileId === profileId
-    )
-  const newItem = await createProfile(item)
-  const sourceProfile = sourceOptions !== undefined || isLocalSource(newItem.id)
+  const previous = requested.id ? await getProfileItem(requested.id) : undefined
+  // An existing id means a refresh. Callers may hold a copy read long before: the startup
+  // updater and "update all" read every profile once and then download them one by one.
+  // The saved entry has the user's current settings, such as the Age key (#2365).
+  const item: Partial<IProfileItem> = previous ? { ...requested, ...previous } : requested
+  const sourceProfile = sourceOptions !== undefined || Boolean(previous?.nodeSource)
+  const previousContent =
+    sourceProfile && previous && existsSync(profilePath(previous.id))
+      ? await getProfileStr(previous.id)
+      : undefined
+  let providerOptions = sourceOptions?.providerOptions
+  if (item.type === 'remote' && !item.substore && !providerOptions && previous?.nodeSource) {
+    const { getLocalConfig } = await import('../local/service')
+    const draft = await getLocalConfig(previous.nodeSource.localProfileId)
+    providerOptions = findProfileSource(draft, previous)?.providerOptions
+  }
+  const newItem = await createProfile(
+    { ...item, nodeSource: previous?.nodeSource },
+    providerOptions
+  )
   let shouldChangeCurrent = false
   let newProfileIsCurrentAfterUpdate = false
   await updateProfileConfig((config) => {
     const existingIndex = config.items.findIndex((i) => i.id === newItem.id)
     if (existingIndex !== -1) {
-      config.items[existingIndex] = newItem
+      config.items[existingIndex] = previous
+        ? keepSettingsSavedDuringRefresh(newItem, previous, config.items[existingIndex])
+        : newItem
     } else {
       config.items.push(newItem)
     }
@@ -306,9 +330,28 @@ export async function addProfileItem(
 
   if (sourceProfile) {
     const { configureLocalSource } = await import('../local/service')
-    await addProfileUpdater(newItem)
-    await configureLocalSource(newItem.id, sourceOptions)
-    return newItem
+    try {
+      await configureLocalSource(newItem.id, sourceOptions, previous)
+    } catch (error) {
+      try {
+        if (!previous) {
+          await removeProfileItemCore(newItem.id)
+        } else {
+          await updateProfileItem(previous)
+          if (previousContent !== undefined) await setProfileStr(previous.id, previousContent)
+        }
+      } catch (restoreError) {
+        profileLogger.error('Failed to restore subscription after source update', restoreError)
+      }
+      throw error
+    }
+    const saved = (await getProfileItem(newItem.id)) ?? newItem
+    const localProfileId = saved.nodeSource ? saved.nodeSource.localProfileId : undefined
+    if (localProfileId && !(await getProfileConfig()).current) {
+      await changeCurrentProfile(localProfileId)
+    }
+    await addProfileUpdater(saved)
+    return saved
   }
 
   // If the new profile will become the current profile, ensure generateProfile is called
@@ -341,6 +384,10 @@ export async function removeProfileItem(id: string): Promise<void> {
     await removePluginForProfile(item.pluginId, id)
     mainWindow?.webContents.send('pluginConfigUpdated')
     return
+  }
+  if (item?.nodeSource && typeof item.nodeSource === 'object') {
+    const { removeLocalSource } = await import('../local/service')
+    await removeLocalSource(id)
   }
   await withProfileRemoval(id, () => removeProfileItemCore(id))
 }
@@ -394,6 +441,9 @@ async function removeProfileItemSteps(id: string): Promise<IProfileItem | undefi
     await updateProfileConfig((config) => {
       removedItem = config.items?.find((i) => i.id === id)
       config.items = config.items?.filter((i) => i.id !== id)
+      for (const entry of config.items) {
+        if (entry.nodeSource && entry.nodeSource.localProfileId === id) delete entry.nodeSource
+      }
       // 并发删除可能在我们切走之后又把 current 指回来（对方选 next 时我们还在列表里）：最终一步再核对一次
       if (config.current !== undefined && !config.items.some((i) => i.id === config.current)) {
         config.current = nextCurrentAfter(config, id)
@@ -429,6 +479,7 @@ interface FetchOptions {
   userAgent: string
   ageSecretKey?: string
   authToken?: string
+  requestHeaders?: Record<string, string[]>
   timeout: number
   substore: boolean
   maxAliasCount?: number
@@ -497,13 +548,32 @@ function parsedProfileSummary(parsed: Record<string, unknown>): string {
   })
 }
 
+function buildSubStoreUrl(
+  rawUrl: string,
+  useProxy: boolean | undefined,
+  mixedPort: number
+): string {
+  const trimmed = rawUrl.trim()
+  if (!isHttpUrl(trimmed) && !subStorePort) throw new Error('Sub-Store service is not running')
+  const urlObj = isHttpUrl(trimmed)
+    ? new URL(trimmed)
+    : new URL(trimmed, `http://127.0.0.1:${subStorePort}`)
+  urlObj.searchParams.set('target', 'ClashMeta')
+  urlObj.searchParams.set('noCache', 'true')
+  if (useProxy && mixedPort !== 0) {
+    urlObj.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
+  }
+  return urlObj.toString()
+}
+
 async function fetchAndValidateSubscription(options: FetchOptions): Promise<FetchResult> {
   const { url, useProxy, mixedPort, userAgent, authToken, timeout, substore, maxAliasCount } =
     options
   const redactedUrl = redactSubscriptionUrl(url)
   const fetchMode = substore ? 'substore' : useProxy ? 'proxy' : 'direct'
 
-  const headers: Record<string, string> = {
+  const headers: Record<string, string | string[]> = {
+    ...options.requestHeaders,
     'User-Agent': userAgent,
     'Accept-Encoding': 'identity'
   }
@@ -523,13 +593,7 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
     | false = false
 
   if (substore) {
-    const urlObj = new URL(`http://127.0.0.1:${subStorePort}${url}`)
-    urlObj.searchParams.set('target', 'ClashMeta')
-    urlObj.searchParams.set('noCache', 'true')
-    if (useProxy && mixedPort !== 0) {
-      urlObj.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
-    }
-    requestUrl = urlObj.toString()
+    requestUrl = buildSubStoreUrl(url, useProxy, mixedPort)
   } else if (useProxy && mixedPort !== 0) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
@@ -537,6 +601,7 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
   let res: AxiosResponse<string>
   try {
     res = await axios.get<string>(requestUrl, {
+      httpsAgent: subscriptionAgent,
       headers,
       responseType: 'text',
       timeout,
@@ -569,6 +634,14 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
   }
 
   const decryptedData = await decryptAgeContent(data, options.ageSecretKey, 'subscription')
+  if (looksLikeHtml(decryptedData)) {
+    await profileLogger.warn(
+      `Remote profile is an HTML page url=${redactedUrl} mode=${fetchMode} status=${res.status}`
+    )
+    throw new Error(
+      'Subscription failed: The server returned a web page instead of a profile. It may be an error or verification page.'
+    )
+  }
   const parsed = parse(decryptedData, { maxAliasCount }) as Record<string, unknown> | null
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     await profileLogger.warn(
@@ -592,12 +665,16 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
   return { data, headers: responseHeaders }
 }
 
-export async function createProfile(item: Partial<IProfileItem>): Promise<IProfileItem> {
+export async function createProfile(
+  item: Partial<IProfileItem>,
+  providerOptions?: LocalSubscriptionOptions['providerOptions']
+): Promise<IProfileItem> {
   const id = item.id || new Date().getTime().toString(16)
   const newItem: IProfileItem = {
     id,
     name: item.name || (item.type === 'remote' ? 'Remote File' : 'Local File'),
     type: item.type || 'local',
+    nodeSource: item.nodeSource,
     url: item.url,
     home: item.home,
     extra: item.extra,
@@ -663,14 +740,18 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
 
   const promise = (async (): Promise<IProfileItem> => {
     const { userAgent, subscriptionTimeout = 30000, yamlMaxAliasCount } = await getAppConfig()
-    const { 'mixed-port': mixedPort = DEFAULT_MIHOMO_PORTS.mixed } =
-      await getControledMihomoConfig()
+    const mixedPort = localProxyPorts(await getControledMihomoConfig()).http ?? 0
     const userItemTimeoutMs =
       typeof newItem.updateTimeout === 'number' && newItem.updateTimeout > 0
         ? newItem.updateTimeout * 1000
         : subscriptionTimeout
 
+    const requestHeaders =
+      !newItem.substore && providerOptions
+        ? normalizeLocalProviderOptions(providerOptions).header
+        : undefined
     const baseOptions: Omit<FetchOptions, 'useProxy' | 'timeout'> = {
+      requestHeaders: requestHeaders as FetchOptions['requestHeaders'],
       url: profileUrl,
       mixedPort,
       userAgent: item.userAgent || userAgent || `mihomo.party/v${app.getVersion()} (clash.meta)`,
@@ -708,8 +789,12 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
     const { data: rawData, headers } = result
     let data = rawData
 
-    if (headers['content-disposition'] && newItem.name === 'Remote File') {
-      newItem.name = parseFilename(headers['content-disposition'])
+    if (newItem.name === 'Remote File') {
+      const parsedName = headers['content-disposition']
+        ? parseFilename(headers['content-disposition'])
+        : 'Remote File'
+      if (parsedName !== 'Remote File') newItem.name = parsedName
+      else newItem.name = profileNameFromUrl(profileUrl) || newItem.name
     }
     if (isHttpUrl(headers['profile-web-page-url'])) {
       newItem.home = headers['profile-web-page-url']
@@ -774,7 +859,7 @@ export async function getProfileImportInfo(
     | 'substore'
     | 'allowFixedInterval'
     | 'updateTimeout'
-  >
+  > & { requestHeaders?: Record<string, string[]> }
 ): Promise<Partial<IProfileItem>> {
   if (!item.url) return {}
   const fallbackName = profileNameFromUrl(item.url)
@@ -787,16 +872,25 @@ export async function getProfileImportInfo(
   } catch {
     // The metadata probe can run before the core configuration is ready.
   }
-  let mixedPort: number = DEFAULT_MIHOMO_PORTS.mixed
+  let mixedPort = 0
   try {
-    mixedPort = (await getControledMihomoConfig())['mixed-port'] ?? mixedPort
+    mixedPort = localProxyPorts(await getControledMihomoConfig()).http ?? 0
   } catch {
     // Fall back to a direct request when the controlled config is unavailable.
   }
-  const headers: Record<string, string> = {
-    'User-Agent': item.userAgent || userAgent || `mihomo.party/v${app.getVersion()} (clash.meta)`,
-    'Accept-Encoding': 'identity'
+  const headers: Record<string, string | string[]> = {}
+  if (!item.substore && item.requestHeaders) {
+    try {
+      const customHeaders = normalizeLocalProviderOptions({ header: item.requestHeaders })
+        .header as Record<string, string[]> | undefined
+      if (customHeaders) Object.assign(headers, customHeaders)
+    } catch {
+      // Invalid custom headers must not block the metadata probe.
+    }
   }
+  headers['User-Agent'] =
+    item.userAgent || userAgent || `mihomo.party/v${app.getVersion()} (clash.meta)`
+  headers['Accept-Encoding'] = 'identity'
   if (item.authToken) headers.Authorization = item.authToken
   let requestUrl = item.url
   let proxy:
@@ -807,12 +901,11 @@ export async function getProfileImportInfo(
       }
     | false = false
   if (item.substore) {
-    const url = new URL(`http://127.0.0.1:${subStorePort}${item.url}`)
-    url.searchParams.set('target', 'ClashMeta')
-    url.searchParams.set('noCache', 'true')
-    if (item.useProxy && mixedPort !== 0)
-      url.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
-    requestUrl = url.toString()
+    try {
+      requestUrl = buildSubStoreUrl(item.url, item.useProxy, mixedPort)
+    } catch {
+      return fallbackName ? { name: fallbackName } : {}
+    }
   } else if (item.useProxy && mixedPort !== 0) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
@@ -822,6 +915,7 @@ export async function getProfileImportInfo(
       : subscriptionTimeout
   const request = (requestProxy: typeof proxy) =>
     axios.head(requestUrl, {
+      httpsAgent: subscriptionAgent,
       headers,
       timeout,
       proxy: requestProxy,
@@ -858,22 +952,19 @@ export async function getProfileImportInfo(
   }
   let responseHeaders =
     response.status >= 200 && response.status < 300 ? normalizeAxiosHeaders(response.headers) : {}
-  const metadataHeaders = [
-    'content-disposition',
-    'profile-web-page-url',
-    'profile-update-interval',
-    'subscription-userinfo'
-  ]
-  if (!metadataHeaders.some((name) => responseHeaders[name])) {
+  if (!responseHeaders['content-disposition']) {
     try {
       const fallback = await axios.get(requestUrl, {
+        httpsAgent: subscriptionAgent,
         headers,
         timeout,
         proxy: responseProxy,
         responseType: 'stream',
         validateStatus: () => true
       })
-      responseHeaders = normalizeAxiosHeaders(fallback.headers)
+      if (fallback.status >= 200 && fallback.status < 300) {
+        responseHeaders = { ...responseHeaders, ...normalizeAxiosHeaders(fallback.headers) }
+      }
       const stream = fallback.data as { destroy?: () => void }
       stream?.destroy?.()
     } catch {
@@ -911,35 +1002,6 @@ export async function validateProfileCandidate(
   try {
     const { core = 'mihomo' } = await getAppConfig()
     const baseProfile = await parseProfileContent(item.id, content, item.ageSecretKey)
-    const { getLocalState } = await import('../local/store')
-    const localState = await getLocalState()
-    const isLocalSource = [...localState.draft.sources, ...localState.published.sources].some(
-      (source) => source.profileId === item.id
-    )
-    if (isLocalSource) {
-      const [{ compileLocalConfig }, { resolveLocalDraft }, { getLocalState }] = await Promise.all([
-        import('../local/compiler'),
-        import('../local/subscriptions'),
-        import('../local/store')
-      ])
-      const state = await getLocalState()
-      const draft = await resolveLocalDraft(state.published, { item, config: baseProfile })
-      if (!draft.sources.some((source) => source.profileId === item.id && source.mode !== 'http')) {
-        draft.sources.push({
-          id: `candidate-${item.id}`,
-          name: `candidate-${item.id}`,
-          mode: 'inline',
-          prefix: '',
-          interval: 0,
-          proxies: (baseProfile?.proxies || []) as Record<string, unknown>[]
-        })
-      }
-      const result = compileLocalConfig(draft, await getControledMihomoConfig())
-      if (result.errors.length) throw new Error(result.errors.join('\n'))
-      await atomicWriteFile(candidatePath, result.yaml, { encoding: 'utf8' })
-      await checkProfileConfig(candidatePath, core, undefined, opts)
-      return
-    }
     await generateProfile(undefined, {
       profileId: item.id,
       baseProfile,
@@ -997,40 +1059,23 @@ export async function setProfileStr(
       }
     }
   }
-  // 读取最新的配置
-  const { current } = await getProfileConfig(true)
-  const currentItem = await getProfileItem(current)
-  if (isLocalProfile(currentItem)) {
-    const { getLocalState } = await import('../local/store')
-    const state = await getLocalState()
-    const linked = state.published.sources.some((source) => source.profileId === id)
-    const item = await getProfileItem(id)
-    if (linked && item) {
-      await validateProfileCandidate(item, content)
-      const previous = await getProfileStr(id)
-      await atomicWriteFile(profilePath(id), content, { encoding: 'utf8' })
-      try {
-        await mihomoHotReloadConfig()
-      } catch (error) {
-        await atomicWriteFile(profilePath(id), previous, { encoding: 'utf8' })
-        try {
-          await mihomoHotReloadConfig()
-        } catch (restoreError) {
-          profileLogger.error('Failed to restore subscription source config', restoreError)
-        }
-        throw error
-      }
-      return
-    }
+  const save = async (): Promise<void> => {
+    const { current } = await getProfileConfig(true)
     await atomicWriteFile(profilePath(id), content, { encoding: 'utf8' })
-    if (id === current) {
-      const { importLocalProfileContent } = await import('../local/store')
-      await importLocalProfileContent(content)
-    }
-    return
+    if (current === id) await reloadCurrentProfile()
   }
-  await atomicWriteFile(profilePath(id), content, { encoding: 'utf8' })
-  if (current === id) await reloadCurrentProfile()
+  if (!isLocalProfile(await getProfileItem(id))) return save()
+  const { withLocalConfigWrite, withLocalProfileScope } = await import('../local/store')
+  await withLocalProfileScope(id, () => withLocalConfigWrite(save))
+}
+
+// 用户在界面上直接改写的订阅内容（编辑文件、编辑隧道、重新加载本地订阅）：先交核心校验，不通过就抛错并保留旧文件，
+// 否则坏内容一旦写入，当前订阅的热加载和重启核心都会失败，所有节点都不可用
+export async function saveProfileStr(id: string, content: string): Promise<void> {
+  const item = await getProfileItem(id)
+  if (!item) throw new Error(`Profile ${id} was not found`)
+  await validateProfileCandidate(item, content)
+  await setProfileStr(id, content)
 }
 
 // 当前订阅的内容已替换：热加载，失败则回退到重启核心
@@ -1056,6 +1101,13 @@ export async function getProfile(id: string | undefined): Promise<IMihomoConfig>
   return await parseProfileContent(id, await getProfileStr(id), item?.ageSecretKey)
 }
 
+// 订阅服务器出错时常返回 HTML 错误页（验证页、404 页等），doctype 和标签的大小写都不固定。
+// 只认大写的 <!DOCTYPE 时，<!doctype html> 开头的内容会报出看不懂的 YAML 解析错误（#855）
+function looksLikeHtml(content: string): boolean {
+  const head = content.trimStart().slice(0, 500)
+  return /^<!doctype\b/i.test(head) || /^<html\b/i.test(head) || /<style[^>]*>/i.test(head)
+}
+
 export async function parseProfileContent(
   id: string | undefined,
   content: string,
@@ -1064,13 +1116,7 @@ export async function parseProfileContent(
   const profile = await decryptAgeContent(content, ageSecretKey, `profile "${id || 'default'}"`)
 
   // 检测是否为 HTML 内容（订阅返回错误页面）
-  const trimmed = profile.trim()
-  if (
-    trimmed.startsWith('<!DOCTYPE') ||
-    trimmed.startsWith('<html') ||
-    trimmed.startsWith('<HTML') ||
-    /<style[^>]*>/i.test(trimmed.slice(0, 500))
-  ) {
+  if (looksLikeHtml(profile)) {
     throw new Error(
       `Profile "${id}" contains HTML instead of YAML. The subscription may have returned an error page. Please re-import or update the subscription.`
     )

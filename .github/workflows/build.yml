@@ -165,6 +165,9 @@ jobs:
           npm_config_target_arch: x64
         run: pnpm install
 
+      - name: Typecheck
+        run: pnpm typecheck
+
       - name: Set Release Version in package.json
         env:
           TARGET_VERSION: ${{ needs.sync-and-check.outputs.release_version }}

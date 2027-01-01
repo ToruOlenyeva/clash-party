@@ -5,8 +5,9 @@ import path from 'path'
 import { triggerAutoProxy, triggerManualProxy } from 'sysproxy-rs'
 import { net } from 'electron'
 import axios from 'axios'
+import i18next from 'i18next'
 import { getAppConfig, getControledMihomoConfig } from '../config'
-import { DEFAULT_MIHOMO_PORTS } from '../../shared/appConfig'
+import { localProxyPorts } from '../utils/localProxyPorts'
 import { pacPort, startPacServer, stopPacServer } from '../resolve/server'
 import { proxyLogger } from '../utils/logger'
 import { resourcesFilesDir } from '../utils/dirs'
@@ -110,12 +111,41 @@ export async function triggerSysProxy(
   return operation
 }
 
-async function enableSysProxy(helperTimeout?: number): Promise<void> {
-  await startPacServer()
+// 轻量模式（仅保留内核）会退出主进程，而 PAC 文件由主进程里的 HTTP 服务提供：退出后系统仍指向
+// 已经不存在的 PAC 地址，代理随之失效。退出前把系统代理改成直接指向本机的内核端口
+// （默认 PAC 脚本指向的也是 127.0.0.1）；下次启动时 init() 会按配置重新设回 PAC。
+export async function switchPacSysProxyToManual(): Promise<boolean> {
   const { sysProxy } = await getAppConfig()
-  const { mode, host, bypass = defaultBypass } = sysProxy
-  const { 'mixed-port': port = DEFAULT_MIHOMO_PORTS.mixed } = await getControledMihomoConfig()
-  const proxyHost = host || '127.0.0.1'
+  if (!sysProxy.enable || sysProxy.mode !== 'auto') return false
+
+  ++triggerSysProxySequence
+  if (triggerSysProxyTimer) {
+    clearTimeout(triggerSysProxyTimer)
+    triggerSysProxyTimer = null
+  }
+
+  // 即将退出：macOS 上 helper 不可用时不做修复（修复会弹管理员密码框），失败交给调用方记录
+  const helperTimeout = 3000
+  const operation = triggerSysProxyQueue.then(async () => {
+    await disableSysProxy(helperTimeout)
+    await enableSysProxy(helperTimeout, true)
+  })
+  triggerSysProxyQueue = operation.catch(() => {})
+  await operation
+  return true
+}
+
+async function enableSysProxy(helperTimeout?: number, forceManual = false): Promise<void> {
+  const { sysProxy } = await getAppConfig()
+  const { host, bypass = defaultBypass } = sysProxy
+  const mode = forceManual ? 'manual' : sysProxy.mode
+  const { http: port = 0, socks = 0 } = localProxyPorts(await getControledMihomoConfig())
+  // with no port to point at, setting the system proxy would only cut this machine off
+  if (mode === 'auto' ? !port && !socks : !port) {
+    throw new Error(i18next.t('sysproxy.error.noProxyPort'))
+  }
+  if (!forceManual) await startPacServer()
+  const proxyHost = forceManual ? '127.0.0.1' : host || '127.0.0.1'
   const formattedBypass = bypass
     .map((entry) => entry.trim())
     .filter(Boolean)
@@ -132,12 +162,14 @@ async function enableSysProxy(helperTimeout?: number): Promise<void> {
         )
       )
     } else {
-      await helperRequest(() =>
-        axios.post(
-          'http://localhost/global',
-          { host: proxyHost, port: port.toString(), bypass: formattedBypass },
-          helperAxiosOptions(helperTimeout)
-        )
+      await helperRequest(
+        () =>
+          axios.post(
+            'http://localhost/global',
+            { host: proxyHost, port: port.toString(), bypass: formattedBypass },
+            helperAxiosOptions(helperTimeout)
+          ),
+        forceManual ? 0 : 2
       )
     }
   } else {
@@ -278,6 +310,8 @@ async function helperRequest(requestFn: () => Promise<unknown>, maxRetries = 2):
         const helperRegistered = await isHelperServiceRegistered()
         const socketExists = isSocketFileExists()
 
+        // 三种修复都要管理员授权。修复失败（多半是用户在授权框点了取消）就到此为止：
+        // 再试一轮只会马上又弹一次授权框，最后还是报同一个连接错误（#1468）
         if (!helperRunning || !helperRegistered || !fs.existsSync(helperPlistPath)) {
           await proxyLogger.info('Helper service unavailable, repairing...')
           try {
@@ -286,6 +320,7 @@ async function helperRequest(requestFn: () => Promise<unknown>, maxRetries = 2):
             continue
           } catch (startError) {
             await proxyLogger.warn('Failed to start helper service', startError)
+            throw lastError
           }
         } else if (!socketExists) {
           await proxyLogger.info('Socket file missing but helper running, requesting recreation...')
@@ -295,6 +330,7 @@ async function helperRequest(requestFn: () => Promise<unknown>, maxRetries = 2):
             continue
           } catch (signalError) {
             await proxyLogger.warn('Failed to request socket recreation', signalError)
+            throw lastError
           }
         } else {
           await proxyLogger.info('Helper socket is unresponsive, restarting service...')
@@ -304,6 +340,7 @@ async function helperRequest(requestFn: () => Promise<unknown>, maxRetries = 2):
             continue
           } catch (restartError) {
             await proxyLogger.warn('Failed to restart helper service', restartError)
+            throw lastError
           }
         }
       }

@@ -20,7 +20,7 @@ import {
   Tooltip
 } from '@heroui/react'
 import { toast } from '@renderer/components/base/toast'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useOverrideConfig } from '@renderer/hooks/use-override-config'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
 import { useSWRConfig } from 'swr'
@@ -41,28 +41,34 @@ import { useTranslation } from 'react-i18next'
 import { isValidCron } from 'cron-validator'
 import { parse } from 'yaml'
 import SettingItem from '../base/base-setting-item'
-import type { LocalObject, LocalSubscriptionOptions } from '../../../../shared/local-config'
+import type {
+  LocalObject,
+  LocalSource,
+  LocalSubscriptionOptions
+} from '../../../../shared/local-config'
 import ProviderOptions from '../local/provider-options'
 import type { HeaderRow } from '../local/provider-fields'
 
 interface Props {
   item: IProfileItem
+  source?: LocalSource
   mode?: 'edit' | 'import'
-  updateProfileItem?: (item: IProfileItem) => Promise<void>
-  addProfileItem?: (item: IProfileItem) => Promise<void>
   onImported?: (item: IProfileItem) => void
   onClose: () => void
 }
 const EditInfoModal: React.FC<Props> = (props) => {
-  const { item, mode = 'edit', updateProfileItem, addProfileItem, onImported, onClose } = props
+  const { item, source, mode = 'edit', onImported, onClose } = props
   const { mutateProfileConfig } = useProfileConfig()
   const { mutate } = useSWRConfig()
   const [localOptions, setLocalOptions] = useState<LocalSubscriptionOptions>({
     mode: 'group'
   })
+  const isImportMode = mode === 'import'
+  const wasSource = !isImportMode && Boolean(source)
+  const [importTarget, setImportTarget] = useState<'profile' | 'source'>(
+    source ? 'source' : 'profile'
+  )
   const [localGroupNames, setLocalGroupNames] = useState<string[]>([])
-  const [sourceGroupsLoaded, setSourceGroupsLoaded] = useState(false)
-  const [isSourceProfile, setIsSourceProfile] = useState(mode === 'import')
   const [providerHeaders, setProviderHeaders] = useState<HeaderRow[]>([])
   const [outbounds, setOutbounds] = useState<string[]>(['DIRECT'])
   const [optionsLoaded, setOptionsLoaded] = useState(false)
@@ -70,11 +76,13 @@ const EditInfoModal: React.FC<Props> = (props) => {
   const { overrideConfig } = useOverrideConfig()
   const { items: overrideItems = [] } = overrideConfig || {}
   const [values, setValues] = useState({
-    ...item
+    ...item,
+    autoUpdate: isImportMode ? (item.autoUpdate ?? true) : item.autoUpdate
   })
-  const isImportMode = mode === 'import'
-  const asSource = isImportMode || isSourceProfile
-  const inputWidth = asSource
+  const autoNameRef = useRef('')
+  const asSource = importTarget === 'source'
+  const compact = isImportMode || asSource
+  const inputWidth = compact
     ? 'w-[65%] min-w-0'
     : 'w-[400px] md:w-[400px] lg:w-[600px] xl:w-[800px]'
   const { t } = useTranslation()
@@ -83,6 +91,17 @@ const EditInfoModal: React.FC<Props> = (props) => {
     if (!isImportMode || values.type !== 'remote' || !url || !/^https?:\/\//i.test(url)) return
     let active = true
     const timer = setTimeout(() => {
+      const requestHeaders: Record<string, string[]> = {}
+      if (asSource && !values.substore) {
+        for (const row of providerHeaders) {
+          const name = row.name.trim()
+          if (!name || !row.values) continue
+          const lower = name.toLowerCase()
+          if (lower === 'user-agent' || lower === 'authorization') continue
+          if (Object.keys(requestHeaders).some((key) => key.toLowerCase() === lower)) continue
+          requestHeaders[name] = row.values.split('\n')
+        }
+      }
       getProfileImportInfo({
         url,
         useProxy: values.useProxy,
@@ -90,7 +109,8 @@ const EditInfoModal: React.FC<Props> = (props) => {
         authToken: values.authToken,
         substore: values.substore,
         allowFixedInterval: values.allowFixedInterval,
-        updateTimeout: values.updateTimeout
+        updateTimeout: values.updateTimeout,
+        ...(Object.keys(requestHeaders).length ? { requestHeaders } : {})
       })
         .then((info) => {
           if (!active) return
@@ -100,11 +120,12 @@ const EditInfoModal: React.FC<Props> = (props) => {
             if (
               info.name &&
               info.name !== 'Remote File' &&
-              (!next.name || next.name === 'Remote File')
-            )
+              (!next.name || next.name === 'Remote File' || next.name === autoNameRef.current)
+            ) {
               next.name = info.name
-            if (info.home && !next.customHome && /^https?:\/\//i.test(info.home))
-              next.customHome = info.home
+              autoNameRef.current = info.name
+            }
+            if (info.home && !next.home && /^https?:\/\//i.test(info.home)) next.home = info.home
             if (info.interval && !next.interval) {
               next.interval = info.interval
               next.autoUpdate = true
@@ -130,74 +151,18 @@ const EditInfoModal: React.FC<Props> = (props) => {
     values.authToken,
     values.substore,
     values.allowFixedInterval,
-    values.updateTimeout
+    values.updateTimeout,
+    asSource,
+    providerHeaders
   ])
   useEffect(() => {
-    if (isImportMode) return
+    if (!asSource || optionsLoaded) return
+    if (!isImportMode && !source) return
     let active = true
-    getLocalConfig()
+    getLocalConfig(source?.localProfileId)
       .then((state) => {
         if (!active) return
-        const providers = parse(state.draft.modules['proxy-providers'])
-        const providerEntries: [string, Record<string, unknown>][] =
-          providers && typeof providers === 'object' && !Array.isArray(providers)
-            ? Object.entries(providers).filter(
-                (entry): entry is [string, Record<string, unknown>] =>
-                  entry[1] !== null && typeof entry[1] === 'object' && !Array.isArray(entry[1])
-              )
-            : []
-        const providerEntry = providerEntries.find(
-          ([name, value]) =>
-            name === item.name ||
-            (value && typeof value === 'object' && value.url === item.url && Boolean(item.url))
-        )
-        const prefix = `[${item.name}] `
-        const localProxies = parse(state.draft.modules.proxies)
-        const nodeSource = Array.isArray(localProxies)
-          ? localProxies.filter(
-              (node): node is Record<string, unknown> =>
-                node !== null &&
-                typeof node === 'object' &&
-                !Array.isArray(node) &&
-                typeof node.name === 'string' &&
-                node.name.startsWith(prefix)
-            )
-          : []
-        const linkedSource = state.draft.sources.find((source) => source.profileId === item.id)
-        const source =
-          linkedSource ||
-          (providerEntry
-            ? {
-                name: providerEntry[0],
-                mode:
-                  providerEntry[1] && typeof providerEntry[1] === 'object'
-                    ? providerEntry[1].type === 'inline'
-                      ? 'inline'
-                      : 'http'
-                    : 'http',
-                prefix:
-                  providerEntry[1] && typeof providerEntry[1] === 'object'
-                    ? String(
-                        (providerEntry[1].override as Record<string, unknown> | undefined)?.[
-                          'additional-prefix'
-                        ] || `[${providerEntry[0]}] `
-                      )
-                    : `[${providerEntry[0]}] `,
-                proxies: []
-              }
-            : nodeSource.length
-              ? {
-                  name: item.name,
-                  mode: 'extract',
-                  prefix,
-                  proxies: nodeSource.map((node) => ({
-                    ...node,
-                    name: String(node.name).slice(prefix.length)
-                  }))
-                }
-              : undefined)
-        setIsSourceProfile(Boolean(source))
-        const groups = parse(state.draft.modules['proxy-groups'])
+        const groups = parse(state.modules['proxy-groups'])
         const names = Array.isArray(groups)
           ? groups
               .filter(
@@ -208,7 +173,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
               .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
           : []
         setLocalGroupNames(names)
-        if (source) {
+        if (!isImportMode && source) {
           const entries =
             source.mode === 'extract'
               ? source.proxies.map((node) => `${source.prefix}${node.name}`)
@@ -229,59 +194,48 @@ const EditInfoModal: React.FC<Props> = (props) => {
                 .map((group) => group.name)
                 .filter((name): name is string => typeof name === 'string')
             : []
+          const providerOptions = structuredClone(source.providerOptions || {})
+          const header = (providerOptions.header || {}) as Record<string, string[]>
+          const customHeaders: HeaderRow[] = []
+          for (const [name, values] of Object.entries(header)) {
+            const lower = name.toLowerCase()
+            if (lower === 'user-agent' || lower === 'authorization') {
+              setValues((current) => ({
+                ...current,
+                [lower === 'user-agent' ? 'userAgent' : 'authToken']: values.join(' ')
+              }))
+            } else customHeaders.push({ name, values: values.join('\n') })
+          }
+          delete providerOptions.header
+          if (typeof providerOptions['age-secret-key'] === 'string')
+            setValues((current) => ({
+              ...current,
+              ageSecretKey: providerOptions['age-secret-key'] as string
+            }))
+          delete providerOptions['age-secret-key']
+          setProviderHeaders(customHeaders)
           setLocalOptions((current) => ({
             ...current,
             mode: source.mode === 'extract' ? 'nodes' : 'group',
             prefix: source.prefix,
             providerName: source.name,
-            targetGroups: selected
+            targetGroups: selected,
+            providerOptions
           }))
-          setSourceGroupsLoaded(true)
-        } else {
-          setSourceGroupsLoaded(false)
         }
-        const providerOptions = structuredClone(
-          linkedSource?.providerOptions || providerEntry?.[1] || {}
-        )
-        const header = (providerOptions.header || {}) as Record<string, string[]>
-        const customHeaders: HeaderRow[] = []
-        for (const [name, values] of Object.entries(header)) {
-          const lower = name.toLowerCase()
-          if (lower === 'user-agent' || lower === 'authorization') {
-            setValues((current) => ({
-              ...current,
-              [lower === 'user-agent' ? 'userAgent' : 'authToken']: values.join(' ')
-            }))
-          } else customHeaders.push({ name, values: values.join('\n') })
-        }
-        delete providerOptions.header
-        if (typeof providerOptions['age-secret-key'] === 'string')
-          setValues((current) => ({
-            ...current,
-            ageSecretKey: providerOptions['age-secret-key'] as string
-          }))
-        delete providerOptions['age-secret-key']
-        setProviderHeaders(customHeaders)
-        setLocalOptions((current) => ({
-          ...current,
-          mode: source?.mode === 'extract' ? 'nodes' : 'group',
-          prefix: source?.prefix,
-          providerName: source?.name,
-          providerOptions
-        }))
         setOptionsLoaded(true)
       })
       .catch((error) => {
-        if (active) toast.error(String(error))
+        if (active && !isImportMode) toast.error(String(error))
       })
     return () => {
       active = false
     }
-  }, [isImportMode, item.id, item.name, item.url])
+  }, [asSource, isImportMode, source, optionsLoaded])
   useEffect(() => {
     if (!asSource) return
     let active = true
-    previewLocalConfig()
+    previewLocalConfig(source?.localProfileId)
       .then((preview) => {
         if (active) setOutbounds(preview.references.outbounds)
       })
@@ -291,7 +245,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
     return () => {
       active = false
     }
-  }, [asSource])
+  }, [asSource, source?.localProfileId])
   const customHome = values.customHome?.trim() || ''
   const validHome = !customHome || (/^https?:\/\//i.test(customHome) && URL.canParse(customHome))
   const canSave =
@@ -303,8 +257,9 @@ const EditInfoModal: React.FC<Props> = (props) => {
   const onSave = async (): Promise<void> => {
     setSaving(true)
     try {
+      const unbinding = !isImportMode && !asSource && (Boolean(source) || Boolean(item.nodeSource))
       const updatedItem = asSource
-        ? values
+        ? { ...values }
         : {
             ...values,
             override: values.override?.filter(
@@ -313,6 +268,15 @@ const EditInfoModal: React.FC<Props> = (props) => {
                 !overrideItems.find((t) => t.id === i)?.global
             )
           }
+      if (
+        isImportMode &&
+        values.type === 'remote' &&
+        values.name &&
+        values.name === autoNameRef.current
+      )
+        updatedItem.name = ''
+      if (unbinding) delete updatedItem.nodeSource
+      let options: LocalSubscriptionOptions | undefined
       if (asSource) {
         const providerOptions: LocalObject = { ...localOptions.providerOptions }
         const header: Record<string, string[]> = {}
@@ -327,36 +291,27 @@ const EditInfoModal: React.FC<Props> = (props) => {
         }
         if (Object.keys(header).length) providerOptions.header = header
         else delete providerOptions.header
-        const options = {
+        options = {
           ...localOptions,
           providerOptions,
-          ...(sourceGroupsLoaded && !isImportMode
-            ? { targetGroups: localOptions.targetGroups || [] }
-            : {})
+          ...(optionsLoaded ? { targetGroups: localOptions.targetGroups || [] } : {})
         }
-        if (isImportMode) {
-          const imported = await importProfile(updatedItem, options)
-          onImported?.(imported)
-        } else {
-          await saveProfile(updatedItem, options)
-          await addProfileUpdater(updatedItem)
-        }
-        await mutate('getLocalConfig')
-      } else if (isImportMode) {
-        if (!addProfileItem) throw new Error('Missing profile import handler')
-        await addProfileItem(updatedItem)
-      } else {
-        if (!updateProfileItem) throw new Error('Missing profile update handler')
-        await updateProfileItem(updatedItem)
-        await addProfileUpdater(updatedItem)
-        if (isSourceProfile) await mutate('getLocalConfig')
-        await mihomoHotReloadConfig()
       }
+      if (isImportMode) {
+        const imported = await importProfile(updatedItem, options)
+        onImported?.(imported)
+      } else {
+        await saveProfile(updatedItem, unbinding ? null : options)
+        await addProfileUpdater(updatedItem)
+        if (!asSource) await mihomoHotReloadConfig()
+      }
+      if (wasSource || asSource || unbinding) await mutate('getLocalConfig')
       onClose()
     } catch (e) {
       toast.error(String(e))
     } finally {
-      if (asSource) mutateProfileConfig()
+      mutateProfileConfig()
+      window.electron.ipcRenderer.send('updateTrayMenu')
       setSaving(false)
     }
   }
@@ -420,19 +375,30 @@ const EditInfoModal: React.FC<Props> = (props) => {
           onValueChange={(customHome) => setValues({ ...values, customHome })}
         />
       </SettingItem>
-      {(isImportMode || isSourceProfile) && (
+      {(isImportMode || wasSource) && (
         <SettingItem title={t('profiles.editInfo.source.title')}>
           <Tabs
             size="sm"
             aria-label={t('profiles.editInfo.source.title')}
-            selectedKey={localOptions.mode}
+            selectedKey={asSource ? localOptions.mode : 'profile'}
             onSelectionChange={(key) => {
-              setLocalOptions({
-                ...localOptions,
-                mode: key as LocalSubscriptionOptions['mode']
-              })
+              setImportTarget(key === 'profile' ? 'profile' : 'source')
+              if (key !== 'profile') {
+                setLocalOptions({
+                  ...localOptions,
+                  mode: key as LocalSubscriptionOptions['mode']
+                })
+              }
             }}
           >
+            <Tab
+              key="profile"
+              title={t(
+                values.type === 'remote'
+                  ? 'profiles.editInfo.source.remote'
+                  : 'profiles.editInfo.source.local'
+              )}
+            />
             <Tab key="group" title={t('profiles.editInfo.source.group')} />
             <Tab key="nodes" title={t('profiles.editInfo.source.nodes')} />
           </Tabs>
@@ -451,9 +417,9 @@ const EditInfoModal: React.FC<Props> = (props) => {
               />
             </SettingItem>
           )}
-          {!isImportMode && sourceGroupsLoaded && (
-            <SettingItem title="关联代理组">
-              <div className="flex flex-wrap gap-x-4 gap-y-1">
+          {optionsLoaded && (
+            <SettingItem title="关联代理组" multiline>
+              <div className={cn(inputWidth, 'flex flex-wrap gap-x-4 gap-y-2 py-1')}>
                 {localGroupNames.length ? (
                   localGroupNames.map((name) => (
                     <Checkbox
@@ -644,14 +610,20 @@ const EditInfoModal: React.FC<Props> = (props) => {
         </>
       )}
       {!asSource && values.type !== undefined && (
-        <SettingItem title={t('profiles.editInfo.override.title')}>
-          <div>
+        <SettingItem title={t('profiles.editInfo.override.title')} multiline>
+          <div className={cn(inputWidth)}>
             {overrideItems
               .filter((i) => i.global)
               .map((i) => {
                 return (
                   <div className="flex mb-2" key={i.id}>
-                    <Button disabled fullWidth variant="flat" size="sm">
+                    <Button
+                      disabled
+                      fullWidth
+                      variant="flat"
+                      size="sm"
+                      className="h-auto min-h-8 whitespace-normal break-words py-1"
+                    >
                       {i.name} ({t('profiles.editInfo.override.global')})
                     </Button>
                   </div>
@@ -662,7 +634,13 @@ const EditInfoModal: React.FC<Props> = (props) => {
               if (overrideItems.find((t) => t.id === i)?.global) return null
               return (
                 <div className="flex mb-2" key={i}>
-                  <Button disabled fullWidth variant="flat" size="sm">
+                  <Button
+                    disabled
+                    fullWidth
+                    variant="flat"
+                    size="sm"
+                    className="h-auto min-h-8 min-w-0 flex-1 whitespace-normal break-words py-1"
+                  >
                     {overrideItems.find((t) => t.id === i)?.name}
                   </Button>
                   <Button
@@ -716,7 +694,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
       size="5xl"
       classNames={{
         backdrop: 'top-[48px]',
-        base: asSource
+        base: compact
           ? 'w-[min(720px,calc(100vw-32px))] max-h-[min(680px,calc(100dvh-96px))]'
           : 'w-[600px] md:w-[600px] lg:w-[800px] xl:w-[1024px]'
       }}
@@ -729,7 +707,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
         <ModalHeader className="flex app-drag">
           {isImportMode ? t('profiles.import') : t('profiles.editInfo.title')}
         </ModalHeader>
-        <ModalBody className={asSource ? 'pt-0' : undefined}>
+        <ModalBody className={compact ? 'pt-0' : undefined}>
           {asSource ? (
             <ProviderOptions
               values={localOptions.providerOptions || {}}
@@ -737,7 +715,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
                 localOptions.prefix ?? `[${localOptions.providerName || values.name || '订阅'}] `
               }
               onPrefixChange={(prefix) => setLocalOptions({ ...localOptions, prefix })}
-              remote={values.type === 'remote'}
+              remote={values.type === 'remote' && !values.substore}
               group={localOptions.mode === 'group'}
               outbounds={outbounds}
               headers={providerHeaders}
